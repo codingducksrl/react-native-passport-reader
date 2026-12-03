@@ -1,0 +1,20 @@
+node_modules/
+build/
+*.tgz
+*.log
+*.tsbuildinfo
+.DS_Store
+.idea/
+.vscode/
+.expo/
+.env*
+
+# Android, when built from the example app
+android/.gradle/
+android/.cxx/
+android/local.properties
+
+# The Swift package that runs the iOS tests
+ios/.build/
+ios/.swiftpm/
+ios/Package.resolved
