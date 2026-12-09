@@ -322,14 +322,14 @@ Decides when to take the photo, from frames. `need`:
 - `'text'`: the same, with text on it, so it's in focus;
 - `'mrz'`: the same valid MRZ is read 3 times, with no other MRZ in between.
 
-`mrz` is the last valid MRZ read (with `'mrz'`), or `null`; it's forgotten after 6 frames without one. `formats`
-(default all): the MRZ formats taken, `MrzFormat` being `'td1' | 'td2' | 'td3'`.
+`mrz` is the last valid MRZ read (with `'mrz'`), or `null`; it's forgotten after 18 frames without one, about 3
+seconds. `formats` (default all): the MRZ formats taken, `MrzFormat` being `'td1' | 'td2' | 'td3'`.
 
 ### `mrzFromLines(lines: string[], formats?: MrzFormat[]): string | null`
 
 The MRZ among lines of text from OCR, when its check digits (composite included) pass and its format is one of
-`formats` (default all). It fixes common OCR mistakes
-(spaces for `<`, `O` for `0` in numbers). The lines of the result are separated by `\n`.
+`formats` (default all). It fixes common OCR mistakes (spaces for `<`, `O` for `0` in numbers, fewer of the fillers
+that end a line, when at least 3 are left). The lines of the result are separated by `\n`.
 
 ### `requestCameraPermission(): Promise<boolean>`
 
