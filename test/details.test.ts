@@ -39,8 +39,8 @@ test('DG11 and DG12 win, and are structured', () => {
   assert.deepEqual(document.otherPersons, [{ surname: 'ERIKSSON', givenNames: 'LEO' }]);
 });
 
-test('a DG11 name without << leaves the MRZ name', () => {
-  assert.equal(details(mrz, { fullName: 'ANNA ERIKSSON' }, {}, now).holder.surname, 'ERIKSSON');
+test('a DG11 name without << that the MRZ does not match leaves the MRZ name', () => {
+  assert.deepEqual(Object.values(details(mrz, { fullName: 'ANNA ERIKSSON' }, {}, now).holder).slice(0, 2), ['ERIKSSON', 'ANNA MARIA']);
 });
 
 test('centuries, and unknown parts of dates', () => {

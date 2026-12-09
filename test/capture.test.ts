@@ -60,3 +60,25 @@ test('mrz: the same MRZ 3 times', () => {
   assert.equal(next({ quad: null, lines: TD1 }).ready, false);
   assert.deepEqual(next({ quad: null, lines: TD1 }), { ready: true, mrz: TD1.join('\n') });
 });
+
+test('only the formats asked for: a passport is TD3, an ID card TD1 or TD2', () => {
+  assert.equal(mrzFromLines(TD1, ['td3']), null);
+  assert.equal(mrzFromLines(TD2, ['td3']), null);
+  assert.equal(mrzFromLines(TD3, ['td1', 'td2']), null);
+  assert.equal(mrzFromLines(TD3, ['td3']), TD3.join('\n'));
+  assert.equal(mrzFromLines(TD2, ['td1', 'td2']), TD2.join('\n'));
+  const passport = tracker('mrz', guide, ['td3']);
+  for (let i = 0; i < 5; i++) assert.deepEqual(passport({ quad: null, lines: TD1 }), { ready: false, mrz: null });
+});
+
+test('mrz: forgotten after 6 frames without it', () => {
+  const next = tracker('mrz', guide);
+  next({ quad: null, lines: TD1 });
+  next({ quad: null, lines: TD1 });
+  for (let i = 0; i < 5; i++) assert.equal(next({ quad: null, lines: [] }).mrz, TD1.join('\n'));
+  assert.deepEqual(next({ quad: null, lines: [] }), { ready: false, mrz: null });
+  // Counting starts again
+  assert.equal(next({ quad: null, lines: TD1 }).ready, false);
+  assert.equal(next({ quad: null, lines: TD1 }).ready, false);
+  assert.equal(next({ quad: null, lines: TD1 }).ready, true);
+});

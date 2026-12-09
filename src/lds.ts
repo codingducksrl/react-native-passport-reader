@@ -1,4 +1,5 @@
 import { type Mrz, parseMrz } from './mrz';
+import { decode as text } from './text';
 
 export type Bytes = Uint8Array;
 
@@ -67,13 +68,13 @@ const utf8 = (b: Bytes) => new TextDecoder().decode(b);
 // Some documents encode dates as BCD rather than ASCII digits
 const date = (b: Bytes) => (/^\d+$/.test(utf8(b)) ? utf8(b) : Array.from(b, (x) => x.toString(16).padStart(2, '0')).join(''));
 
-function fields<T>(dg: Bytes, text: Record<number, keyof T>, dates: Record<number, keyof T>, binary: Record<number, keyof T>, others: [keyof T, number]): T {
+function fields<T>(dg: Bytes, texts: Record<number, keyof T>, dates: Record<number, keyof T>, binary: Record<number, keyof T>, others: [keyof T, number]): T {
   const out: Record<string, unknown> = {};
   for (const { tag, value } of content(dg)) {
-    if (tag in text) out[text[tag] as string] = utf8(value);
+    if (tag in texts) out[texts[tag] as string] = text(value);
     else if (tag in dates) out[dates[tag] as string] = date(value);
     else if (tag in binary) out[binary[tag] as string] = value;
-    else if (tag === 0xa0) out[others[0] as string] = list(value).filter((t) => t.tag === others[1]).map((t) => utf8(t.value));
+    else if (tag === 0xa0) out[others[0] as string] = list(value).filter((t) => t.tag === others[1]).map((t) => text(t.value));
   }
   return out as T;
 }

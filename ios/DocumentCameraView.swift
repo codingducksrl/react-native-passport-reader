@@ -169,8 +169,8 @@ private final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     let margin = layout.guide.insetBy(dx: -layout.guide.width / 10, dy: -layout.guide.height / 10)
     let text = textRequest(fill.vision(margin).intersection(CGRect(x: 0, y: 0, width: 1, height: 1)))
     try? VNImageRequestHandler(cvPixelBuffer: pixels, orientation: .right).perform(layout.text ? [rectangles, text] : [rectangles])
-    let quad = documentRectangle(rectangles.results, fill, layout.guide).map { document in
-      [document.topLeft, document.topRight, document.bottomRight, document.bottomLeft].flatMap { corner -> [Double] in
+    let quad = documentCorners(rectangles.results, fill, layout.guide, layout.view).map { corners in
+      corners.flatMap { corner -> [Double] in
         let point = fill.view(corner)
         return [point.x, point.y]
       }
@@ -180,7 +180,10 @@ private final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
   }
 }
 
-/// Straightens the document in the photo, or crops the guide's region when there's none, to a JPEG of the given size.
+/**
+ * Straightens the document in the photo, or crops the guide's region when there's none, turns it round when it's upside
+ * down, and saves it as a JPEG of the given size.
+ */
 private func scan(_ photo: CGImage, view: CGSize, guide: CGRect, size: CGSize, text: Bool) async throws -> (String, [String]) {
   let image = CIImage(cgImage: photo).oriented(.right)
   let extent = image.extent.size
@@ -188,13 +191,13 @@ private func scan(_ photo: CGImage, view: CGSize, guide: CGRect, size: CGSize, t
   let rectangles = rectanglesRequest()
   try? VNImageRequestHandler(ciImage: image).perform([rectangles])
   var document: CIImage
-  if let quad = documentRectangle(rectangles.results, fill, guide) {
+  if let corners = documentCorners(rectangles.results, fill, guide, view) {
     let pixel = { (point: CGPoint) in CIVector(x: point.x * extent.width, y: point.y * extent.height) }
     document = image.applyingFilter("CIPerspectiveCorrection", parameters: [
-      "inputTopLeft": pixel(quad.topLeft),
-      "inputTopRight": pixel(quad.topRight),
-      "inputBottomRight": pixel(quad.bottomRight),
-      "inputBottomLeft": pixel(quad.bottomLeft),
+      "inputTopLeft": pixel(corners[0]),
+      "inputTopRight": pixel(corners[1]),
+      "inputBottomRight": pixel(corners[2]),
+      "inputBottomLeft": pixel(corners[3]),
     ])
   } else {
     let region = fill.vision(guide).applying(CGAffineTransform(scaleX: extent.width, y: extent.height))
@@ -206,8 +209,17 @@ private func scan(_ photo: CGImage, view: CGSize, guide: CGRect, size: CGSize, t
   document = document.transformed(
     by: CGAffineTransform(scaleX: size.width / bounds.width, y: size.height / bounds.height).translatedBy(x: -bounds.minX, y: -bounds.minY),
     highQualityDownsample: true)
-  guard let output = ciContext.createCGImage(document, from: CGRect(origin: .zero, size: size)) else {
+  guard var output = ciContext.createCGImage(document, from: CGRect(origin: .zero, size: size)) else {
     throw failure("CAPTURE_FAILED", "The photo can't be processed")
+  }
+  // Text reads far better the right way up: when it does turned round, the document was upside down
+  let upright = textRequest(level: .fast)
+  let turned = textRequest(level: .fast)
+  try? VNImageRequestHandler(cgImage: output, orientation: .up).perform([upright])
+  try? VNImageRequestHandler(cgImage: output, orientation: .down).perform([turned])
+  if turned.characters >= 20, turned.score > 2 * upright.score {
+    let flipped = CIImage(cgImage: output).oriented(.down)
+    if let image = ciContext.createCGImage(flipped, from: flipped.extent) { output = image }
   }
   let recognition = textRequest()
   if text { try? VNImageRequestHandler(cgImage: output).perform([recognition]) }
@@ -248,28 +260,58 @@ private func rectanglesRequest() -> VNDetectRectanglesRequest {
   return request
 }
 
-private func textRequest(_ region: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)) -> VNRecognizeTextRequest {
+private func textRequest(_ region: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1), level: VNRequestTextRecognitionLevel = .accurate) -> VNRecognizeTextRequest {
   let request = VNRecognizeTextRequest()
-  request.recognitionLevel = .accurate
+  request.recognitionLevel = level
   request.usesLanguageCorrection = false
   request.regionOfInterest = region
   return request
 }
 
-/// The largest rectangle shaped like the guide (not both pages of an open passport) whose centre lies inside it.
-private func documentRectangle(_ rectangles: [VNRectangleObservation]?, _ fill: AspectFill, _ guide: CGRect) -> VNRectangleObservation? {
+// Past this, the corner taken as the top left is no longer certain: an open passport at 45° came out turned and stretched
+private let maxTilt = 30.0
+
+/**
+ * The largest rectangle shaped like the guide (not both pages of an open passport), whose centre lies inside it and
+ * tilted at most `maxTilt`: its corners in Vision's space, clockwise from the one at the view's top left.
+ */
+private func documentCorners(_ rectangles: [VNRectangleObservation]?, _ fill: AspectFill, _ guide: CGRect, _ view: CGSize) -> [CGPoint]? {
   rectangles?
     .filter {
       let box = $0.boundingBox
       let shape = box.width * fill.scale.width / (box.height * fill.scale.height) / (guide.width / guide.height)
       return (0.7...1.4).contains(shape) && guide.contains(fill.view(CGPoint(x: box.midX, y: box.midY)))
     }
-    .max { $0.boundingBox.width * $0.boundingBox.height < $1.boundingBox.width * $1.boundingBox.height }
+    .compactMap { rectangle -> (corners: [CGPoint], area: CGFloat)? in
+      // Ordered in view points (y down), where clockwise and top left are as the user sees them
+      let corners = [rectangle.topLeft, rectangle.topRight, rectangle.bottomRight, rectangle.bottomLeft]
+      let points = corners.map { corner -> CGPoint in
+        let point = fill.view(corner)
+        return CGPoint(x: point.x * view.width, y: point.y * view.height)
+      }
+      let centre = CGPoint(x: points.map(\.x).reduce(0, +) / 4, y: points.map(\.y).reduce(0, +) / 4)
+      var order = Array(0..<4).sorted { atan2(points[$0].y - centre.y, points[$0].x - centre.x) < atan2(points[$1].y - centre.y, points[$1].x - centre.x) }
+      let first = order.firstIndex(of: order.min { points[$0].x + points[$0].y < points[$1].x + points[$1].y }!)!
+      order = Array(order[first...] + order[..<first])
+      let top = (points[order[0]], points[order[1]])
+      let tilt = abs(atan2(top.1.y - top.0.y, top.1.x - top.0.x)) * 180 / .pi
+      return tilt > maxTilt ? nil : (order.map { corners[$0] }, rectangle.boundingBox.width * rectangle.boundingBox.height)
+    }
+    .max { $0.area < $1.area }?.corners
 }
 
 private extension VNRecognizeTextRequest {
   // With a region of interest, boxes are relative to it: the order is unchanged.
   var lines: [String] {
     (results ?? []).sorted { $0.boundingBox.midY > $1.boundingBox.midY }.compactMap { $0.topCandidates(1).first?.string }
+  }
+
+  var characters: Int {
+    (results ?? []).compactMap { $0.topCandidates(1).first }.reduce(0) { $0 + $1.string.filter { $0.isLetter || $0.isNumber }.count }
+  }
+
+  /// The letters and digits read, each weighed by its line's confidence.
+  var score: Double {
+    (results ?? []).compactMap { $0.topCandidates(1).first }.reduce(0) { $0 + Double($1.string.filter { $0.isLetter || $0.isNumber }.count) * Double($1.confidence) }
   }
 }

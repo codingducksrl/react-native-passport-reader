@@ -6,6 +6,7 @@ import UIKit
 public class PassportReaderModule: Module {
   // Main-actor state. Ids come from JS; sessions up to `closed` are over, even if their connect arrives later.
   private var reader: Reader?
+  private var closing: Reader?  // the last one closed, until the next session begins
   private var closed = 0
 
   public func definition() -> ModuleDefinition {
@@ -18,9 +19,15 @@ public class PassportReaderModule: Module {
       @MainActor (id: Int, key: [String: String], dataGroups: [Int]?, bacFallback: Bool, messages: [String: String]) async throws -> [String: Any] in
       guard NFCTagReaderSession.readingAvailable else { throw failure("NFC_UNAVAILABLE", "NFC tag reading is not available") }
       guard id > self.closed else { throw cancelled }
-      self.reader?.close(nil, nil)
+      let last = self.reader ?? self.closing
+      last?.close(nil, nil)
       let reader = Reader(id: id, onStep: self.reporter(id))
       self.reader = reader
+      self.closing = nil
+      // CoreNFC queues or refuses a session that begins while the last one's sheet is still closing (after an error, or
+      // Riprova right after Annulla)
+      await last?.ended()
+      guard self.reader === reader, id > self.closed else { throw cancelled }
       do {
         let accessKey: PassportAccessKey = key["can"].map { PassportAccessKey.can($0) } ?? .mrz(key["mrz"] ?? "")
         return try await reader.connect(key: accessKey, dataGroups: dataGroups, bacFallback: bacFallback, messages: messages)
@@ -43,7 +50,11 @@ public class PassportReaderModule: Module {
       guard let reader = self.reader, reader.id <= id else { return }
       reader.close(error, done)
       self.reader = nil
+      self.closing = reader
     }
+
+    // Android keeps reader mode on between sessions; iOS has nothing like it.
+    Function("hold") { (_: Bool) in }
 
     OnDestroy {
       DispatchQueue.main.async { self.reader?.close(nil, nil) }
@@ -100,6 +111,10 @@ private final class Reader: NSObject, NFCTagReaderSessionDelegate {
   private var dg14: DataGroup14?
   private var dg15: DataGroup15?
   private(set) var invalidation: Error?
+  private var retried = false
+  private var began = false
+  private var over = false  // the last session began was invalidated
+  private var endWaiters: [CheckedContinuation<Void, Never>] = []
 
   init(id: Int, onStep: @escaping (String) -> Void) {
     self.id = id
@@ -118,17 +133,40 @@ private final class Reader: NSObject, NFCTagReaderSessionDelegate {
   func connect(key: PassportAccessKey, dataGroups: [Int]?, bacFallback: Bool, messages: [String: String]) async throws -> [String: Any] {
     (self.key, self.dataGroups, self.bacFallback, self.messages) = (key, dataGroups, bacFallback, messages)
     return try await withCheckedThrowingContinuation { continuation in
-      // Before iOS 26.4, PACE polling can't be combined with the others.
-      let polling: NFCTagReaderSession.PollingOption
-      if #available(iOS 26.4, *) { polling = [.iso14443, .pace] } else { polling = .iso14443 }
-      guard let session = NFCTagReaderSession(pollingOption: polling, delegate: self, queue: .main) else {
-        return continuation.resume(throwing: failure("NFC_UNAVAILABLE", "NFC tag reading is not available"))
-      }
       pending = continuation
-      self.session = session
-      show("prompt")
-      session.begin()
+      begin()
     }
+  }
+
+  private func begin() {
+    guard pending != nil else { return markOver() }
+    // Before iOS 26.4, PACE polling can't be combined with the others.
+    let polling: NFCTagReaderSession.PollingOption
+    if #available(iOS 26.4, *) { polling = [.iso14443, .pace] } else { polling = .iso14443 }
+    guard let session = NFCTagReaderSession(pollingOption: polling, delegate: self, queue: .main) else {
+      return finish(.failure(failure("NFC_UNAVAILABLE", "NFC tag reading is not available")))
+    }
+    self.session = session
+    began = true
+    over = false
+    show("prompt")
+    session.begin()
+  }
+
+  /// Returns once the session is invalidated and its sheet gone, or after 3 s.
+  @MainActor func ended() async {
+    guard began, !over else { return }
+    await withCheckedContinuation { continuation in
+      endWaiters.append(continuation)
+      DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.markOver() }
+    }
+  }
+
+  private func markOver() {
+    over = true
+    let waiters = endWaiters
+    endWaiters = []
+    waiters.forEach { $0.resume() }
   }
 
   func activeAuth(_ challenge: [UInt8]) async throws -> [String: Any] {
@@ -147,11 +185,15 @@ private final class Reader: NSObject, NFCTagReaderSessionDelegate {
   /// Ends the session; the NFC sheet shows `error` if there is one, otherwise `done` next to its checkmark.
   func close(_ error: String?, _ done: String?) {
     finish(.failure(cancelled))
-    if let error {
-      session?.invalidate(errorMessage: error)
+    if let session {
+      if let error {
+        session.invalidate(errorMessage: error)
+      } else {
+        if let done { session.alertMessage = done }
+        session.invalidate()
+      }
     } else {
-      if let done { session?.alertMessage = done }
-      session?.invalidate()
+      markOver()  // between two tries, or never begun
     }
     session = nil
     tagReader = nil
@@ -160,9 +202,19 @@ private final class Reader: NSObject, NFCTagReaderSessionDelegate {
   func tagReaderSessionDidBecomeActive(_ session: NFCTagReaderSession) {}
 
   func tagReaderSession(_ session: NFCTagReaderSession, didInvalidateWithError error: Error) {
+    let code = (error as? NFCReaderError)?.code
+    // CoreNFC refused the session, another one still closing: once more, after a second
+    if !retried, pending != nil, tagReader == nil, code == .readerSessionInvalidationErrorSystemIsBusy || code == .readerSessionInvalidationErrorSessionTerminatedUnexpectedly {
+      retried = true
+      self.session = nil
+      DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.begin() }
+      return
+    }
     invalidation = error
+    self.session = nil
     tagReader = nil
     finish(.failure(error))
+    markOver()
   }
 
   func tagReaderSession(_ session: NFCTagReaderSession, didDetect tags: [NFCTag]) {
@@ -321,7 +373,7 @@ private func coded(_ error: Error) -> Error {
     switch error.code {
     case .readerSessionInvalidationErrorUserCanceled, .readerTransceiveErrorSessionInvalidated: return cancelled
     case .readerSessionInvalidationErrorSessionTimeout: return failure("TIMEOUT", "NFC session timed out")
-    case .readerSessionInvalidationErrorSystemIsBusy: return failure("BUSY", "NFC is busy, retry")
+    case .readerSessionInvalidationErrorSystemIsBusy, .readerSessionInvalidationErrorSessionTerminatedUnexpectedly: return failure("BUSY", "NFC is busy, retry")
     case .readerTransceiveErrorTagConnectionLost, .readerTransceiveErrorTagResponseError, .readerTransceiveErrorTagNotConnected:
       return failure("TAG_LOST", "Document connection lost")
     default: return failure("CARD_ERROR", error.localizedDescription)

@@ -29,6 +29,11 @@ type PassportReaderModule = {
   activeAuth(id: number, challenge: Uint8Array): Promise<{ status: Check; signature: Uint8Array | null }>;
   /** Ends every session up to `id`. iOS shows `error` in the NFC sheet, or else `done` next to its checkmark. */
   close(id: number, error: string | null, done: string | null): void;
+  /**
+   * Android: while on, NFC reader mode stays on between sessions, and a document found with no session waiting is kept
+   * for the next one. iOS: does nothing.
+   */
+  hold(on: boolean): void;
   addListener(event: 'onStep', listener: (event: { id: number; step: NativeStep }) => void): { remove(): void };
   /** Asks for camera access when not asked yet; true when granted. */
   requestCameraPermission(): Promise<boolean>;

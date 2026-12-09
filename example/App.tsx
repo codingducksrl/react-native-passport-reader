@@ -122,7 +122,7 @@ export default function App() {
 
   return (
     <>
-      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 20, paddingTop: 70, gap: 12 }}>
+      <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false} contentContainerStyle={{ padding: 20, paddingTop: 70, gap: 12 }}>
         <TextInput
           style={[mono, { borderWidth: 1, borderColor: '#ccc', borderRadius: 6, padding: 8, minHeight: 80 }]}
           multiline

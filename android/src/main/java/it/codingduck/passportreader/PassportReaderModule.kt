@@ -1,10 +1,16 @@
 package it.codingduck.passportreader
 
 import android.Manifest
+import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.net.Uri
 import android.nfc.NfcAdapter
 import android.nfc.Tag
 import android.nfc.tech.IsoDep
+import androidx.core.content.ContextCompat
 import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -19,35 +25,91 @@ import org.opencv.core.MatOfInt
 import org.opencv.imgcodecs.Imgcodecs
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.Executors
+
+private const val READER_FLAGS = NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_NFC_B or NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK
 
 class PassportReaderModule : Module() {
+  private class Request(val id: Int, val key: AccessKey, val dataGroups: List<Int>?, val bacFallback: Boolean)
+
   // Session state, guarded by `lock`. Ids come from JS; sessions up to `closed` are over, even if their connect arrives later.
   private val lock = Any()
   private var session = 0
   private var closed = 0
   private var pending: Promise? = null
+  private var request: Request? = null // the session's, until a document is found
+  private var found: Tag? = null
   private var tag: IsoDep? = null
   private var passport: Passport? = null
+  // Reader mode is on in `reader` during a session, and between sessions while `held`. Android finds a document once
+  // until it's moved away, and a reader mode turned on while one is there only takes effect after: so while held, a
+  // document found with no session waiting, or left on the phone after a session, is kept in `waiting` for the next.
+  private var held = false
+  private var reader: Activity? = null
+  private var waiting: Tag? = null
+  // Closes a session's tag, which can wait for an exchange in progress, and reads a kept document after that.
+  private val nfc = Executors.newSingleThreadExecutor()
+  private val readerCallback = NfcAdapter.ReaderCallback { discovered(it) }
+
+  private val adapterState = object : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+      when (intent.getIntExtra(NfcAdapter.EXTRA_ADAPTER_STATE, NfcAdapter.STATE_OFF)) {
+        // Turning NFC off drops reader mode: a session waiting for a document would wait forever
+        NfcAdapter.STATE_TURNING_OFF, NfcAdapter.STATE_OFF -> synchronized(lock) {
+          reader = null
+          if (session != 0) end(unavailable())
+          waiting = null
+        }
+        NfcAdapter.STATE_ON -> synchronized(lock) {
+          if (held) appContext.currentActivity?.let { runCatching { readerOn(it) } }
+        }
+      }
+    }
+  }
 
   override fun definition() = ModuleDefinition {
     Name("PassportReader")
 
     Events("onStep")
 
+    OnCreate {
+      // A protected broadcast: only the NFC service sends it
+      appContext.reactContext?.let { ContextCompat.registerReceiver(it, adapterState, IntentFilter(NfcAdapter.ACTION_ADAPTER_STATE_CHANGED), ContextCompat.RECEIVER_EXPORTED) }
+    }
+
     // The messages are for the iOS NFC sheet: Android has none.
     AsyncFunction("connect") { id: Int, key: Map<String, String>, dataGroups: List<Int>?, bacFallback: Boolean, _: Map<String, String>, promise: Promise ->
       val activity = appContext.currentActivity ?: throw CodedException("NFC_UNAVAILABLE", "No foreground activity", null)
-      val adapter = NfcAdapter.getDefaultAdapter(activity)
-      if (adapter?.isEnabled != true) throw CodedException("NFC_UNAVAILABLE", "NFC is missing or turned off", null)
-      val accessKey = AccessKey(key)
+      if (NfcAdapter.getDefaultAdapter(activity)?.isEnabled != true) throw unavailable()
+      val next = Request(id, AccessKey(key), dataGroups, bacFallback)
       start(id, promise)
-      try {
-        val flags = NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_NFC_B or NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK
-        synchronized(lock) {
-          if (session == id) adapter.enableReaderMode(activity, { onTag(it, id, accessKey, dataGroups, bacFallback) }, flags, null)
+      // `this` here is the module definition's builder: the module's fields are reached unqualified
+      val keptTag = synchronized(lock) {
+        if (session != id) return@synchronized null
+        try {
+          readerOn(activity)
+        } catch (e: Exception) {
+          pending?.reject(coded(e, false))
+          pending = null
+          return@synchronized null
         }
-      } catch (e: Exception) {
-        take(id)?.reject(coded(e, false))
+        val kept = waiting
+        waiting = null
+        if (kept == null) request = next
+        kept
+      }
+      if (keptTag != null) nfc.execute { read(keptTag, next, kept = true) }
+    }
+
+    Function("hold") { on: Boolean ->
+      synchronized(lock) {
+        held = on
+        if (on) {
+          appContext.currentActivity?.takeIf { NfcAdapter.getDefaultAdapter(it)?.isEnabled == true }?.let { runCatching { readerOn(it) } }
+        } else {
+          waiting = null
+          if (session == 0) readerOff()
+        }
       }
     }
 
@@ -68,7 +130,14 @@ class PassportReaderModule : Module() {
       }
     }
 
-    OnDestroy { synchronized(lock) { end() } }
+    OnDestroy {
+      runCatching { appContext.reactContext?.unregisterReceiver(adapterState) }
+      synchronized(lock) {
+        held = false
+        end()
+      }
+      nfc.shutdown()
+    }
 
     View(DocumentCameraView::class) {
       Events("onFrame", "onCameraError")
@@ -116,48 +185,90 @@ class PassportReaderModule : Module() {
 
   private fun take(id: Int): Promise? = synchronized(lock) { pending.takeIf { session == id }.also { if (it != null) pending = null } }
 
-  // Runs on the NFC thread; the tag stays connected after returning, until the session ends.
-  private fun onTag(discovered: Tag, id: Int, key: AccessKey, dataGroups: List<Int>?, bacFallback: Boolean) {
-    val promise = take(id) ?: return
+  // On the NFC thread. Goes to the session waiting for a document, or is kept for the next one while held.
+  private fun discovered(detected: Tag) {
+    val request = synchronized(lock) {
+      request.also {
+        if (it != null) request = null
+        else if (held && IsoDep.get(detected) != null) waiting = detected
+      }
+    } ?: return
+    read(detected, request, kept = false)
+  }
+
+  // On the NFC thread, or on `nfc` for a kept document; the tag stays connected after returning, until the session ends.
+  private fun read(detected: Tag, request: Request, kept: Boolean) {
+    val id = request.id
     var card: IsoDepCard? = null
     try {
-      val isoDep = IsoDep.get(discovered) ?: throw CodedException("NOT_AN_EMRTD", "Not an ISO 14443-4 card", null)
+      val isoDep = IsoDep.get(detected) ?: throw CodedException("NOT_AN_EMRTD", "Not an ISO 14443-4 card", null)
       card = IsoDepCard(isoDep)
-      card.open()
+      try {
+        card.open()
+      } catch (e: Exception) {
+        // A kept document may have been moved away since: the session waits for the next one found
+        val waits = kept && synchronized(lock) { (session == id && this.request == null).also { if (it) this.request = request } }
+        if (waits) return
+        throw e
+      }
       synchronized(lock) {
         if (session != id) throw cancelled()
+        found = detected
         tag = isoDep
       }
       step(id, "detected")
       step(id, "authenticating")
-      val passport = Passport(card, key, bacFallback)
-      val read = passport.read(dataGroups) { step(id, "reading") }
-      synchronized(lock) {
+      val passport = Passport(card, request.key, request.bacFallback)
+      val read = passport.read(request.dataGroups) { step(id, "reading") }
+      val promise = synchronized(lock) {
         if (session != id) throw cancelled()
         this.passport = passport
-      }
+        pending.also { pending = null }
+      } ?: throw cancelled()
       promise.resolve(read)
     } catch (e: Exception) {
-      val cancelled = synchronized(lock) { session != id }
+      val promise = take(id)
       // The card may have been reset (reconnected) after the session ended.
-      if (cancelled) card?.close()
-      promise.reject(if (cancelled) cancelled() else coded(e, card?.lost == true))
+      if (promise == null) card?.close()
+      promise?.reject(coded(e, card?.lost == true))
     }
   }
 
   private fun step(id: Int, step: String) = sendEvent("onStep", mapOf("id" to id, "step" to step))
 
-  private fun end() {
-    pending?.reject(cancelled())
+  // Always applied again: reader mode is one for the whole phone, and the system's own (Samsung sets one while the camera
+  // is open) replaces it, then clears it with whatever app's was on
+  private fun readerOn(activity: Activity) {
+    val adapter = NfcAdapter.getDefaultAdapter(activity) ?: throw unavailable()
+    adapter.enableReaderMode(activity, readerCallback, READER_FLAGS, null)
+    reader = activity
+  }
+
+  private fun readerOff() {
+    val activity = reader ?: return
+    reader = null
+    waiting = null
+    runCatching { NfcAdapter.getDefaultAdapter(activity)?.disableReaderMode(activity) }
+  }
+
+  private fun end(error: CodedException = cancelled()) {
+    pending?.reject(error)
     pending = null
+    request = null
     passport = null
-    runCatching { tag?.close() }
+    // IsoDep.close can wait for an exchange in progress, up to its timeout: not on the JS thread
+    tag?.let { nfc.execute { runCatching { it.close() } } }
     tag = null
+    // Still on the phone, unless it was moved away: then the next session waits for the next one found
+    if (held && waiting == null) waiting = found
+    found = null
     session = 0
-    appContext.currentActivity?.let { NfcAdapter.getDefaultAdapter(it)?.disableReaderMode(it) }
+    if (!held) readerOff()
   }
 
   private fun cancelled() = CodedException("CANCELLED", "Cancelled", null)
+
+  private fun unavailable() = CodedException("NFC_UNAVAILABLE", "NFC is missing or turned off", null)
 
   private fun coded(e: Exception, lost: Boolean) = when {
     e is CodedException -> e

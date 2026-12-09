@@ -133,3 +133,20 @@ export async function readDocument<T>(key: AccessKey, use: (document: DocumentSe
 
 /** Aborts the session in progress. */
 export const cancel = () => Native.close(session, null, null);
+
+let holders = 0;
+
+/**
+ * Android: keeps NFC reader mode on until the returned function is called, also between `readDocument` calls. A
+ * document that is already on the phone when `readDocument` starts, or that stays there after a failed read, is then
+ * read at once; otherwise Android keeps it and the read waits until it's moved away and back. iOS: does nothing.
+ */
+export function holdReader(): () => void {
+  if (holders++ === 0) Native.hold(true);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    if (--holders === 0) Native.hold(false);
+  };
+}

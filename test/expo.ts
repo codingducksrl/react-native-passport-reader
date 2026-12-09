@@ -12,6 +12,7 @@ export const chip = {
   }),
   activeAuth: async (_id: number, _challenge: Uint8Array): Promise<{ status: Check; signature: Uint8Array | null }> => ({ status: 'passed', signature: new Uint8Array(1) }),
   closed: [] as [number, string | null, string | null][],
+  held: [] as boolean[],
   listeners: new Set<StepListener>(),
   emit: (id: number, step: NativeStep) => chip.listeners.forEach((listener) => listener({ id, step })),
 };
@@ -20,6 +21,7 @@ export const requireNativeModule = () => ({
   connect: (...args: Parameters<typeof chip.connect>) => chip.connect(...args),
   activeAuth: (id: number, challenge: Uint8Array) => chip.activeAuth(id, challenge),
   close: (id: number, error: string | null, done: string | null) => void chip.closed.push([id, error, done]),
+  hold: (on: boolean) => void chip.held.push(on),
   addListener: (_event: 'onStep', listener: StepListener) => {
     chip.listeners.add(listener);
     return { remove: () => chip.listeners.delete(listener) };
