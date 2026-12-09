@@ -19,7 +19,9 @@ const FORMATS: Record<MrzFormat, { width: number; count: number; min: number; ma
 };
 
 function read(lines: string[], format: (typeof FORMATS)[MrzFormat]): string | null {
-  if (lines.some((l) => l.length < format.min || l.length > format.max)) return null;
+  // The fillers that end a line only pad it, and OCR often reads fewer of them: a line that ends in 3 of them may be
+  // shorter. One that doesn't may have lost part of a name. Lines with check digits end in a digit.
+  if (lines.some((l) => (l.length < format.min && !l.endsWith('<<<')) || l.length > format.max)) return null;
   const fitted = lines.map((l) => l.replace(/<+$/, '').padEnd(format.width, '<'));
   if (fitted.some((l) => l.length > format.width)) return null;
   // TD1 keeps the document number check digit on the first line
@@ -62,13 +64,14 @@ const area = (q: number[]) => Math.abs(q[0] * q[3] - q[2] * q[1] + q[2] * q[5] -
 const fits = (q: number[], [x, y, w, h]: Rect) =>
   [0, 2, 4, 6].every((i) => q[i] >= x - 0.1 * w && q[i] <= x + 1.1 * w && q[i + 1] >= y - 0.1 * h && q[i + 1] <= y + 1.1 * h) && area(q) >= 0.5 * w * h;
 
-// Frames without the MRZ after which it's forgotten: about a second, so it can't go with another document's photo.
-const FORGET_AFTER = 6;
+// Frames without the MRZ after which it's forgotten: about 3 seconds, so it can't go with another document's photo. A
+// passport's MRZ, small, may be read in one frame out of several: forgotten after a second, it never got its 3 reads.
+const FORGET_AFTER = 18;
 
 /**
  * Decides when to take the photo. `edges`: the document is steady in the guide for 4 frames; `text`: the same, with text
  * on it (it's in focus); `mrz`: the same valid MRZ, of one of `formats`, is read 3 times, with no other MRZ in between.
- * The MRZ is forgotten after about a second without it.
+ * The MRZ is forgotten after 18 frames without it, about 3 seconds.
  */
 export function tracker(need: 'edges' | 'text' | 'mrz', guide: Rect, formats: MrzFormat[] = ALL_FORMATS) {
   let steady = 0;

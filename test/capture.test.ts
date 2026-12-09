@@ -20,6 +20,12 @@ test('cleans OCR noise', () => {
   assert.equal(mrzFromLines(['P<UTOERIKSSON  ANNA MARIA                   ', 'L898902C3 6UTO74O8122F1204159ZE184226B<<<<<1O']), TD3.join('\n'));
 });
 
+test('takes a line that ends in fewer fillers, not one that lost them all', () => {
+  assert.equal(mrzFromLines(['P<UTOERIKSSON<<ANNA<MARIA<<<', TD3[1]]), TD3.join('\n'));
+  assert.equal(mrzFromLines(['I<UTOD231458907<<<', TD1[1], 'ERIKSSON<<ANNA<MARIA<<<']), TD1.join('\n'));
+  assert.equal(mrzFromLines(['P<UTOERIKSSON<<ANNA<MARIA', TD3[1]]), null);
+});
+
 test('rejects wrong check digits, composite included', () => {
   assert.equal(mrzFromLines([TD1[0].replace('7<<', '71<'), TD1[1], TD1[2]]), null);
   assert.equal(mrzFromLines([TD3[0], TD3[1].replace('ZE184226B', 'ZE184226C')]), null);
@@ -71,11 +77,17 @@ test('only the formats asked for: a passport is TD3, an ID card TD1 or TD2', () 
   for (let i = 0; i < 5; i++) assert.deepEqual(passport({ quad: null, lines: TD1 }), { ready: false, mrz: null });
 });
 
-test('mrz: forgotten after 6 frames without it', () => {
+test('mrz: read now and then, as a passport often is', () => {
+  const passport = tracker('mrz', guide, ['td3']);
+  const frames = Array.from({ length: 30 }, (_, i) => (i % 8 === 0 ? TD3 : [TD3[0].slice(0, 20)]));
+  assert.equal(frames.findIndex((lines) => passport({ quad: null, lines }).ready), 16);
+});
+
+test('mrz: forgotten after 18 frames without it', () => {
   const next = tracker('mrz', guide);
   next({ quad: null, lines: TD1 });
   next({ quad: null, lines: TD1 });
-  for (let i = 0; i < 5; i++) assert.equal(next({ quad: null, lines: [] }).mrz, TD1.join('\n'));
+  for (let i = 0; i < 17; i++) assert.equal(next({ quad: null, lines: [] }).mrz, TD1.join('\n'));
   assert.deepEqual(next({ quad: null, lines: [] }), { ready: false, mrz: null });
   // Counting starts again
   assert.equal(next({ quad: null, lines: TD1 }).ready, false);
