@@ -74,8 +74,8 @@ export default function App() {
 async function scan() {
   try {
     const { type, photos, holder, document, chip } = await scanDocument();
-    // type: 'id' | 'passport' | 'licence'
-    // photos.front, photos.back (ID cards and licences) or photos.page (passports)
+    // type: 'id' | 'passport' | 'licence' | 'photos'
+    // photos.front, photos.back (ID cards, licences, photos) or photos.page (passports)
   } catch (e) {
     if (e.code !== 'CANCELLED') throw e;
   }
@@ -89,14 +89,20 @@ The screens open in a modal:
    document is steady and in focus (on MRZ sides, once the MRZ reads correctly three times). After 5 seconds the user
    can also shoot by hand.
 3. **Review**: the user checks the photo. On MRZ sides the screen shows the document number, date of birth and expiry
-   read from it, and lets the user go on only when the check digits are right.
+   read from it, and lets the user go on only when the check digits are right (and `accept`, if you pass it, takes the
+   document).
 4. **Chip**: the user holds the document to the phone. On iOS this is the system NFC sheet; on Android the screen shows
-   each step. For ID cards and residence permits with no chip, the user taps "Il documento non ha il chip" (on iOS, on
-   the back's review) and goes on to the summary.
+   each step, and after 10 seconds without a document suggests moving it away and back. For ID cards and residence
+   permits with no chip, the user taps "Il documento non ha il chip" (on iOS, on the back's review) and goes on to the
+   summary.
 5. **Summary**: the holder's data, the face from the chip and the photos. Pass `showResult: false` to skip it, for
    example when your app shows its own.
 
-Driving licences have no chip: their flow is the two photos and the summary.
+Driving licences have no chip: their flow is the two photos and the summary. So is `type: 'photos'`, for any other
+card to photograph without reading anything (it isn't in the choice: pass it as `type`).
+
+"Annulla" on the chip screen, and on an error screen, goes back to the review of the MRZ photo, where the user can
+retake it or go on to the chip again. The X at the top, on the screens with no "Annulla", closes the scan.
 
 ### The result
 
@@ -135,29 +141,49 @@ Driving licences have no chip: their flow is the two photos and the summary.
 }
 ```
 
-- `photos` are JPEGs in the app's cache directory, straightened to the document's edges. Move or delete them when
-  you're done.
+- `photos` are JPEGs in the app's cache directory, straightened to the document's edges and turned the right way up
+  when the document was upside down. Move or delete them when you're done.
 - `holder` and `document` combine the MRZ with the chip's personal details (DG11) and document details (DG12). Where
-  both have a field, the chip's DG11 and DG12 win: they can have accents and aren't shortened. Text is as the document
-  stores it. Dates are ISO 8601, shortened to `'1985-03'` or `'1985'` when the document leaves the day or month unknown.
+  both have a field, the chip's DG11 and DG12 win: they can have accents and aren't shortened (see
+  [Special characters](#special-characters)). Dates are ISO 8601, shortened to `'1985-03'` or `'1985'` when the document leaves the day or month unknown.
   Countries are the codes printed on the document (`'ITA'`, `'D'`…). Places and addresses are lists of their parts, as
   the chip stores them.
 - `chip.faces` are the photos stored on the chip, as stored: often JPEG 2000, which React Native's `<Image>` can't show.
-- `holder`, `document` and `chip` are missing for driving licences. For documents with no chip, `holder` and
+  `toJpeg(face.image)` writes one as a JPEG file and returns its URI.
+- `holder`, `document` and `chip` are missing for driving licences and `type: 'photos'`. For documents with no chip, `holder` and
   `document` come from the MRZ alone and `chip` is missing.
 
 See the [API reference](docs/API.md) for every field.
+
+### Special characters
+
+The MRZ only has the letters A to Z: names there are transliterated (Ä is `AE` or `A`, ß `SS`, Đ `D` or `DJ`, Ș `S`).
+A document with no chip, or read with `noChip()`, can only give those.
+
+The chip's DG11 and DG12 are meant to be UTF-8, and the library returns German, French, Spanish, Romanian, Polish,
+Hungarian, Balkan, Greek or Cyrillic letters as they are. It also repairs what some issuers write instead:
+
+- text in Latin-1 or Windows-1252 (not valid UTF-8) is decoded as such;
+- letters past Latin-1 cut to the low byte of their code point (Bosnia and Herzegovina writes Č as a control
+  character) are put back, Romanian Ș and Ț by the issuing state;
+- in names, letters cut to another letter (š written as `a`) are put back by lining the name up with the MRZ's; the
+  same alignment splits a DG11 name written without `<<` into surname and given names.
+
+A single-byte encoding other than Latin-1 or Windows-1252 (such as ISO 8859-2) can't be told apart from them, and a
+place or address with a letter cut to another letter can't be repaired, having no MRZ to line up with.
 
 ### Options
 
 ```ts
 await scanDocument({
   type: 'passport', // skips the choice of document
+  accept: ({ document }) => document.issuingState === 'ITA' || 'Serve un passaporto italiano', // true, false or the text to show
   read: { require: ['passive', 'chip'] }, // options of the chip read, see readDocument
   use: async (session) => {}, // runs while the chip is open; its result is `result`
   onProgress: (progress) => {}, // { step: 'front' | 'back' | 'page' | 'chip', state }
   showResult: false, // skips the summary screen
   accent: '#0B57D0', // colour of the main buttons
+  appearance: 'dark', // 'auto' (the system's, default), 'light' or 'dark'
   texts: { finish: 'Done' }, // replaces any built-in text
 });
 ```
@@ -298,6 +324,12 @@ The key can be:
 On iOS the system NFC sheet shows `prompt` and a message for each step; pass `prompt`, `messages` and `error` to change
 them. Android has no sheet: use `onStep` to show progress. `cancel()` stops the read in progress.
 
+On Android, a document already on the phone when the read starts is only found once it's moved away and back. While a
+screen asks for the document, call `holdReader()` and the release function it returns when the screen goes: reader
+mode stays on in between, and a document put on the phone early, or left there after a failed read, is read at once.
+Not while the camera is open: some phones (Samsung) set their own reader mode then, and clearing it clears yours. The
+built-in screens hold it on the chip and error screens.
+
 ## Using only the camera
 
 `<DocumentCamera>` shows the back camera, finds the document's edges and reads text in the guide on each frame.
@@ -356,11 +388,13 @@ Errors have a `code`:
 | `NFC_UNAVAILABLE`                          | The phone has no NFC, or it's turned off.                                              |
 | `NOT_AN_EMRTD`                             | The card isn't an electronic travel document.                                          |
 | `CARD_ERROR`                               | The chip's data is malformed.                                                          |
+| `WRONG_DOCUMENT`                           | `accept` refused the chip's MRZ. The message is the text `accept` gave, if any.        |
+| `IMAGE_UNREADABLE`                         | `toJpeg` got neither a JPEG nor a JPEG 2000 image.                                     |
 | `CAMERA_DENIED`, `CAMERA_ERROR`            | No camera access, or the camera failed (`useDocumentScan` error states).               |
 | `CAPTURE_FAILED`                           | The photo couldn't be taken or saved.                                                  |
 
 With the built-in screens, the user can retry most of these on an error screen. `scanDocument` only rejects with
-`CANCELLED`, `BUSY`, `CHECK_FAILED`, or an error thrown by your `use` (and a plain error when `DocumentScannerHost`
+`CANCELLED`, `BUSY`, `CHECK_FAILED`, `WRONG_DOCUMENT`, or an error thrown by your `use` (and a plain error when `DocumentScannerHost`
 isn't mounted).
 
 ## Data and privacy

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { cancel, readDocument } from '../src/read';
+import { cancel, holdReader, readDocument } from '../src/read';
 import type { NativeRead } from '../src/native';
 import { chip } from './expo';
 import { tlv } from './tlv';
@@ -139,4 +139,15 @@ test('cancel closes the latest session', async () => {
   await assert.rejects(readDocument(MRZ, async () => {}), { code: 'CANCELLED' });
   cancel();
   assert.deepEqual(chip.closed.at(-1), [id, null, null]);
+});
+
+test('holdReader: on with the first hold, off when the last is released, once each', () => {
+  chip.held = [];
+  const first = holdReader();
+  const second = holdReader();
+  first();
+  first();
+  assert.deepEqual(chip.held, [true]);
+  second();
+  assert.deepEqual(chip.held, [true, false]);
 });

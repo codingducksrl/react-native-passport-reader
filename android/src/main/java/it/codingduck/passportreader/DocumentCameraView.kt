@@ -1,6 +1,7 @@
 package it.codingduck.passportreader
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -9,23 +10,35 @@ import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
+import android.hardware.display.DisplayManager
 import android.net.Uri
 import android.os.SystemClock
 import android.util.Log
 import android.util.Size
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import androidx.annotation.OptIn
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
 import androidx.camera.core.ExperimentalGetImage
+import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.core.UseCase
+import androidx.camera.core.UseCaseGroup
+import androidx.camera.core.ViewPort
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
-import androidx.camera.view.LifecycleCameraController
+import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import expo.modules.kotlin.AppContext
@@ -39,27 +52,37 @@ import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.MatOfPoint
 import org.opencv.core.MatOfPoint2f
+import org.opencv.core.Point
 import org.opencv.core.Size as CvSize
 import org.opencv.imgproc.Imgproc
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.Executors
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.max
 import kotlin.math.roundToInt
 
 internal val openCvLoaded by lazy { OpenCVLoader.initLocal() }
 
+// Past this, the corner taken as the top left is no longer certain: an open passport at 45° came out turned and stretched
+private const val MAX_TILT = 30.0
+
 class DocumentCameraView(context: Context, appContext: AppContext) : ExpoView(context, appContext) {
   // React Native doesn't lay out native children, such as the TextureView the preview adds once the camera starts.
   override val shouldUseAndroidLayout = true
+
+  private class Bound(val camera: Camera, val useCases: Array<UseCase>, val capture: ImageCapture, val rotation: Int, val width: Int, val height: Int)
 
   private val onFrame by EventDispatcher<Map<String, Any?>>()
   private val onCameraError by EventDispatcher()
   private val preview = PreviewView(context).apply { implementationMode = PreviewView.ImplementationMode.COMPATIBLE }
   private val executor = Executors.newSingleThreadExecutor()
   private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-  private var controller: LifecycleCameraController? = null
+  private val displays = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+  private var provider: ProcessCameraProvider? = null
+  private var loading = false
+  private var bound: Bound? = null
   private var analysed = 0L
 
   var active = false
@@ -70,23 +93,45 @@ class DocumentCameraView(context: Context, appContext: AppContext) : ExpoView(co
   var torch = false
     set(value) {
       field = value
-      controller?.enableTorch(value)
+      bound?.camera?.cameraControl?.enableTorch(value)
     }
   @Volatile var text = false
   @Volatile var aspect = 1.586
   @Volatile var guide = listOf(0f, 0f, 1f, 1f)
 
+  private val displayListener = object : DisplayManager.DisplayListener {
+    override fun onDisplayAdded(displayId: Int) {}
+    override fun onDisplayRemoved(displayId: Int) {}
+    override fun onDisplayChanged(displayId: Int) {
+      if (displayId == display?.displayId) update()
+    }
+  }
+
+  private val pinch = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+    override fun onScale(detector: ScaleGestureDetector): Boolean {
+      val camera = bound?.camera ?: return false
+      val zoom = camera.cameraInfo.zoomState.value ?: return false
+      camera.cameraControl.setZoomRatio((zoom.zoomRatio * detector.scaleFactor).coerceIn(zoom.minZoomRatio, zoom.maxZoomRatio))
+      return true
+    }
+  })
+
   init {
     addView(preview, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+    // The use cases are bound once the preview has its size, and again when its size or the display's rotation changes
+    preview.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> update() }
+    preview.setOnTouchListener { _, event -> touch(event) }
   }
 
   override fun onAttachedToWindow() {
     super.onAttachedToWindow()
+    displays.registerDisplayListener(displayListener, null)
     update()
   }
 
   override fun onDetachedFromWindow() {
     super.onDetachedFromWindow()
+    displays.unregisterDisplayListener(displayListener)
     stop()
   }
 
@@ -97,10 +142,10 @@ class DocumentCameraView(context: Context, appContext: AppContext) : ExpoView(co
   }
 
   fun capture(promise: Promise) {
-    val controller = controller ?: throw CodedException("CAPTURE_FAILED", "The camera isn't running", null)
+    val capture = bound?.capture ?: throw CodedException("CAPTURE_FAILED", "The camera isn't running", null)
     val reject = { e: Exception -> promise.reject(CodedException("CAPTURE_FAILED", e.message ?: e.toString(), e)) }
     try {
-      controller.takePicture(executor, object : ImageCapture.OnImageCapturedCallback() {
+      capture.takePicture(executor, object : ImageCapture.OnImageCapturedCallback() {
         override fun onCaptureSuccess(image: ImageProxy) = try {
           promise.resolve(image.use(::straighten))
         } catch (e: Exception) {
@@ -114,41 +159,80 @@ class DocumentCameraView(context: Context, appContext: AppContext) : ExpoView(co
     }
   }
 
-  private fun update() = if (active && isAttachedToWindow) start() else stop()
+  private fun update() {
+    if (!active || !isAttachedToWindow) return stop()
+    val provider = provider ?: return load()
+    val rotation = preview.display?.rotation ?: return
+    val viewPort = preview.getViewPort(rotation) ?: return // not laid out yet
+    bound?.let { if (it.rotation == rotation && it.width == preview.width && it.height == preview.height) return }
+    bind(provider, viewPort, rotation)
+  }
 
-  private fun start() {
-    if (controller != null) return
-    val owner = appContext.currentActivity as? LifecycleOwner ?: return fail("No activity to run the camera in")
+  private fun load() {
+    if (loading) return
     if (!context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA)) return fail("No back camera")
     if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return fail("Camera permission not granted")
     if (!openCvLoaded) return fail("OpenCV failed to load")
-    val controller = LifecycleCameraController(context).apply {
-      // Large enough to read an MRZ; the default 640×480 isn't.
-      imageAnalysisResolutionSelector = ResolutionSelector.Builder()
-        .setResolutionStrategy(ResolutionStrategy(Size(1920, 1080), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER))
-        .build()
-      setImageAnalysisAnalyzer(executor, ::analyze)
-      enableTorch(torch)
-      bindToLifecycle(owner)
-    }
-    controller.initializationFuture.addListener({
+    loading = true
+    val future = ProcessCameraProvider.getInstance(context)
+    future.addListener({
+      loading = false
       try {
-        controller.initializationFuture.get()
+        provider = future.get()
       } catch (e: Exception) {
-        fail(e.cause?.message ?: e.toString())
+        return@addListener fail(e.cause?.message ?: e.toString())
       }
+      update()
     }, ContextCompat.getMainExecutor(context))
-    preview.controller = controller
-    this.controller = controller
+  }
+
+  // Every use case takes the display's rotation, not the sensor's: the interface may be locked upright while the phone
+  // lies flat or turns, and the frames and the photo must stay as the preview shows them. The view port gives all three
+  // the crop the preview shows.
+  private fun bind(provider: ProcessCameraProvider, viewPort: ViewPort, rotation: Int) {
+    val owner = appContext.currentActivity as? LifecycleOwner ?: return fail("No activity to run the camera in")
+    stop()
+    val shown = Preview.Builder().setTargetRotation(rotation).build().also { it.setSurfaceProvider(preview.surfaceProvider) }
+    val analysis = ImageAnalysis.Builder()
+      // Large enough to read an MRZ; the default 640×480 isn't.
+      .setResolutionSelector(
+        ResolutionSelector.Builder()
+          .setResolutionStrategy(ResolutionStrategy(Size(1920, 1080), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER))
+          .build()
+      )
+      .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+      .setTargetRotation(rotation)
+      .build()
+      .also { it.setAnalyzer(executor, ::analyze) }
+    val capture = ImageCapture.Builder().setTargetRotation(rotation).build()
+    val group = UseCaseGroup.Builder().setViewPort(viewPort).addUseCase(shown).addUseCase(analysis).addUseCase(capture).build()
+    try {
+      val camera = provider.bindToLifecycle(owner, CameraSelector.DEFAULT_BACK_CAMERA, group)
+      camera.cameraControl.enableTorch(torch)
+      bound = Bound(camera, arrayOf(shown, analysis, capture), capture, rotation, preview.width, preview.height)
+    } catch (e: Exception) {
+      fail(e.message ?: e.toString())
+    }
   }
 
   private fun stop() {
-    preview.controller = null
-    controller?.unbind()
-    controller = null
+    val bound = bound ?: return
+    this.bound = null
+    provider?.unbind(*bound.useCases)
   }
 
   private fun fail(message: String) = onCameraError(mapOf("message" to message))
+
+  // A pinch zooms, a tap focuses there.
+  @SuppressLint("ClickableViewAccessibility")
+  private fun touch(event: MotionEvent): Boolean {
+    pinch.onTouchEvent(event)
+    if (event.actionMasked == MotionEvent.ACTION_UP && !pinch.isInProgress) {
+      val point = preview.meteringPointFactory.createPoint(event.x, event.y)
+      bound?.camera?.cameraControl?.startFocusAndMetering(FocusMeteringAction.Builder(point).build())
+    }
+    return true
+  }
 
   @OptIn(ExperimentalGetImage::class)
   private fun analyze(image: ImageProxy) = image.use {
@@ -177,7 +261,8 @@ class DocumentCameraView(context: Context, appContext: AppContext) : ExpoView(co
     }
   }
 
-  // Straightens the document in a still, or crops the guide when there's none, and saves it as a JPEG.
+  // Straightens the document in a still, or crops the guide when there's none, turns it round when it's upside down, and
+  // saves it as a JPEG.
   private fun straighten(image: ImageProxy): Map<String, Any> {
     val jpeg = image.planes[0].buffer.let { buffer -> ByteArray(buffer.remaining()).also { buffer.get(it) } }
     val options = BitmapFactory.Options().apply {
@@ -198,10 +283,15 @@ class DocumentCameraView(context: Context, appContext: AppContext) : ExpoView(co
     val toDocument = if (corners == null) fill(guide, w, h) else Matrix().apply { setPolyToPoly(corners, 0, floatArrayOf(0f, 0f, w, 0f, w, h, 0f, h), 0, 4) }
     Canvas(document).drawBitmap(bitmap, fromBitmap.apply { postConcat(toDocument) }, Paint(Paint.FILTER_BITMAP_FLAG))
     bitmap.recycle()
+    // Text reads far better the right way up: when it does turned round, the document was upside down
+    val upright = recognize(InputImage.fromBitmap(document, 0))
+    val turned = recognize(InputImage.fromBitmap(document, 180))
+    val upsideDown = characters(turned) >= 20 && score(turned) > 2 * score(upright)
+    val photo = if (!upsideDown) document else Bitmap.createBitmap(document, 0, 0, document.width, document.height, Matrix().apply { setRotate(180f) }, true).also { document.recycle() }
     val file = File(appContext.cacheDirectory, "${UUID.randomUUID()}.jpg")
-    file.outputStream().use { document.compress(Bitmap.CompressFormat.JPEG, 90, it) }
-    val lines = if (text) recognize(InputImage.fromBitmap(document, 0)).map { it.text } else emptyList()
-    return mapOf("uri" to Uri.fromFile(file).toString(), "width" to document.width, "height" to document.height, "lines" to lines)
+    file.outputStream().use { photo.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+    val lines = if (text) (if (upsideDown) turned else upright).map { it.text } else emptyList()
+    return mapOf("uri" to Uri.fromFile(file).toString(), "width" to photo.width, "height" to photo.height, "lines" to lines)
   }
 
   private fun recognize(image: InputImage) = Tasks.await(recognizer.process(image)).textBlocks.flatMap { it.lines }.sortedBy { it.boundingBox?.top }
@@ -220,6 +310,10 @@ class DocumentCameraView(context: Context, appContext: AppContext) : ExpoView(co
   }
 }
 
+private fun characters(lines: List<Text.Line>) = lines.sumOf { line -> line.text.count(Char::isLetterOrDigit) }
+
+private fun score(lines: List<Text.Line>) = lines.sumOf { line -> line.text.count(Char::isLetterOrDigit) * line.confidence.toDouble() }
+
 // Scales and centres `source` to cover a `width` × `height` box, as the preview's FILL_CENTER does.
 private fun fill(source: RectF, width: Float, height: Float) = Matrix().apply {
   val scale = max(width / source.width(), height / source.height())
@@ -230,7 +324,7 @@ private fun fill(source: RectF, width: Float, height: Float) = Matrix().apply {
 
 /**
  * The largest convex quadrilateral in `gray` shaped like `guide` (not both pages of an open passport), covering a fifth of
- * it and centred in it, as view corners clockwise from the top left.
+ * it, centred in it and tilted at most `MAX_TILT`, as view corners clockwise from the top left.
  */
 private fun findDocument(gray: Mat, toView: Matrix, guide: RectF): FloatArray? {
   val scale = 500f / max(gray.cols(), gray.rows())
@@ -244,23 +338,32 @@ private fun findDocument(gray: Mat, toView: Matrix, guide: RectF): FloatArray? {
   edges.release()
   val fromEdges = Matrix(toView).apply { preScale(1 / scale, 1 / scale) }
   val bounds = RectF(guide).also { Matrix().apply { fromEdges.invert(this) }.mapRect(it) }
-  val corners = contours.map { contour ->
+  return contours.mapNotNull { contour ->
     val curve = MatOfPoint2f(*contour.toArray())
-    MatOfPoint2f().also { Imgproc.approxPolyDP(curve, it, 0.02 * Imgproc.arcLength(curve, true), true) }
-  }.filter { polygon ->
+    val polygon = MatOfPoint2f().also { Imgproc.approxPolyDP(curve, it, 0.02 * Imgproc.arcLength(curve, true), true) }
     val points = polygon.toArray()
+    if (points.size != 4 || !Imgproc.isContourConvex(MatOfPoint(*points))) return@mapNotNull null
     val box = Imgproc.boundingRect(polygon)
-    points.size == 4 && Imgproc.isContourConvex(MatOfPoint(*points)) &&
-      box.width.toFloat() / box.height / (bounds.width() / bounds.height()) in 0.7f..1.4f &&
-      Imgproc.contourArea(polygon) >= 0.2 * bounds.width() * bounds.height() &&
-      bounds.contains(points.sumOf { it.x }.toFloat() / 4, points.sumOf { it.y }.toFloat() / 4)
-  }.maxByOrNull { Imgproc.contourArea(it) }?.toArray() ?: return null
-  val points = FloatArray(8) { (if (it % 2 == 0) corners[it / 2].x else corners[it / 2].y).toFloat() }
-    .also { fromEdges.mapPoints(it) }
-    .toList().chunked(2)
-  val cx = points.map { it[0] }.average()
-  val cy = points.map { it[1] }.average()
-  val clockwise = points.sortedBy { atan2(it[1] - cy, it[0] - cx) }
-  val first = clockwise.indexOf(clockwise.minBy { it[0] + it[1] })
-  return (clockwise.drop(first) + clockwise.take(first)).flatten().toFloatArray()
+    val area = Imgproc.contourArea(polygon)
+    if (box.width.toFloat() / box.height / (bounds.width() / bounds.height()) !in 0.7f..1.4f) return@mapNotNull null
+    if (area < 0.2 * bounds.width() * bounds.height()) return@mapNotNull null
+    if (!bounds.contains(points.sumOf { it.x }.toFloat() / 4, points.sumOf { it.y }.toFloat() / 4)) return@mapNotNull null
+    val corners = clockwise(points, fromEdges)
+    if (tilt(corners) > MAX_TILT) null else corners to area
+  }.maxByOrNull { it.second }?.first
 }
+
+/** `points` in view pixels, clockwise from the one with the smallest x + y. */
+private fun clockwise(points: Array<Point>, toView: Matrix): FloatArray {
+  val mapped = FloatArray(8) { (if (it % 2 == 0) points[it / 2].x else points[it / 2].y).toFloat() }
+    .also { toView.mapPoints(it) }
+    .toList().chunked(2)
+  val cx = mapped.map { it[0] }.average()
+  val cy = mapped.map { it[1] }.average()
+  val sorted = mapped.sortedBy { atan2(it[1] - cy, it[0] - cx) }
+  val first = sorted.indexOf(sorted.minBy { it[0] + it[1] })
+  return (sorted.drop(first) + sorted.take(first)).flatten().toFloatArray()
+}
+
+/** The angle of the top edge to the horizontal, in degrees. */
+private fun tilt(corners: FloatArray) = Math.toDegrees(abs(atan2((corners[3] - corners[1]).toDouble(), (corners[2] - corners[0]).toDouble())))

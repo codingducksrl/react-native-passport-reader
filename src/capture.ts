@@ -6,14 +6,19 @@ export type Frame = { quad: number[] | null; lines: string[] };
 /** x, y, width, height, 0..1 of the view. */
 export type Rect = [number, number, number, number];
 
-// width, lines, raw line lengths accepted, digit positions in the second line, composite input and check digit
-const FORMATS = [
-  { width: 30, count: 3, min: 25, max: 36, digits: [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 29], composite: (l: string[]) => [l[0].slice(5) + l[1].slice(0, 7) + l[1].slice(8, 15) + l[1].slice(18, 29), l[1][29]] },
-  { width: 36, count: 2, min: 31, max: 42, digits: [9, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 35], composite: (l: string[]) => [l[1].slice(0, 10) + l[1].slice(13, 20) + l[1].slice(21, 35), l[1][35]] },
-  { width: 44, count: 2, min: 38, max: 50, digits: [9, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 42, 43], composite: (l: string[]) => [l[1].slice(0, 10) + l[1].slice(13, 20) + l[1].slice(21, 43), l[1][43]] },
-];
+/** ICAO 9303 MRZ formats: `td1` 3 lines of 30 (ID cards), `td2` 2 lines of 36, `td3` 2 lines of 44 (passports). */
+export type MrzFormat = 'td1' | 'td2' | 'td3';
 
-function read(lines: string[], format: (typeof FORMATS)[number]): string | null {
+const ALL_FORMATS: MrzFormat[] = ['td1', 'td2', 'td3'];
+
+// width, lines, raw line lengths accepted, digit positions in the second line, composite input and check digit
+const FORMATS: Record<MrzFormat, { width: number; count: number; min: number; max: number; digits: number[]; composite: (l: string[]) => [string, string] }> = {
+  td1: { width: 30, count: 3, min: 25, max: 36, digits: [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 29], composite: (l) => [l[0].slice(5) + l[1].slice(0, 7) + l[1].slice(8, 15) + l[1].slice(18, 29), l[1][29]] },
+  td2: { width: 36, count: 2, min: 31, max: 42, digits: [9, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 35], composite: (l) => [l[1].slice(0, 10) + l[1].slice(13, 20) + l[1].slice(21, 35), l[1][35]] },
+  td3: { width: 44, count: 2, min: 38, max: 50, digits: [9, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 42, 43], composite: (l) => [l[1].slice(0, 10) + l[1].slice(13, 20) + l[1].slice(21, 43), l[1][43]] },
+};
+
+function read(lines: string[], format: (typeof FORMATS)[MrzFormat]): string | null {
   if (lines.some((l) => l.length < format.min || l.length > format.max)) return null;
   const fitted = lines.map((l) => l.replace(/<+$/, '').padEnd(format.width, '<'));
   if (fitted.some((l) => l.length > format.width)) return null;
@@ -32,14 +37,14 @@ function read(lines: string[], format: (typeof FORMATS)[number]): string | null 
   }
 }
 
-/** The MRZ among OCR lines (top to bottom) when its check digits, composite included, pass; else null. */
-export function mrzFromLines(lines: string[]): string | null {
+/** The MRZ among OCR lines (top to bottom) when its check digits, composite included, pass; else null. `formats`: the ones to look for. */
+export function mrzFromLines(lines: string[], formats: MrzFormat[] = ALL_FORMATS): string | null {
   // OCR reads fillers as spaces, or adds spaces between groups: each line is tried both ways
   const readings = lines.map((l) => {
     const upper = l.toUpperCase().replace(/«/g, '<<').replace(/‹/g, '<');
     return [...new Set([upper.replace(/\s/g, '<'), upper.replace(/\s/g, '')])].map((r) => r.replace(/[^0-9A-Z<]/g, ''));
   });
-  for (const format of FORMATS) {
+  for (const format of formats.map((f) => FORMATS[f])) {
     for (let i = 0; i + format.count <= lines.length; i++) {
       const window = readings.slice(i, i + format.count).reduce<string[][]>((all, line) => all.flatMap((c) => line.map((r) => [...c, r])), [[]]);
       for (const candidate of window) {
@@ -57,20 +62,27 @@ const area = (q: number[]) => Math.abs(q[0] * q[3] - q[2] * q[1] + q[2] * q[5] -
 const fits = (q: number[], [x, y, w, h]: Rect) =>
   [0, 2, 4, 6].every((i) => q[i] >= x - 0.1 * w && q[i] <= x + 1.1 * w && q[i + 1] >= y - 0.1 * h && q[i + 1] <= y + 1.1 * h) && area(q) >= 0.5 * w * h;
 
+// Frames without the MRZ after which it's forgotten: about a second, so it can't go with another document's photo.
+const FORGET_AFTER = 6;
+
 /**
  * Decides when to take the photo. `edges`: the document is steady in the guide for 4 frames; `text`: the same, with text
- * on it (it's in focus); `mrz`: the same valid MRZ is read 3 times, with no other MRZ in between.
+ * on it (it's in focus); `mrz`: the same valid MRZ, of one of `formats`, is read 3 times, with no other MRZ in between.
+ * The MRZ is forgotten after about a second without it.
  */
-export function tracker(need: 'edges' | 'text' | 'mrz', guide: Rect) {
+export function tracker(need: 'edges' | 'text' | 'mrz', guide: Rect, formats: MrzFormat[] = ALL_FORMATS) {
   let steady = 0;
   let previous: number[] | null = null;
   let mrz: string | null = null;
   let reads = 0;
+  let misses = 0;
   return ({ quad, lines }: Frame): { ready: boolean; mrz: string | null } => {
     if (need === 'mrz') {
-      const read = mrzFromLines(lines);
+      const read = mrzFromLines(lines, formats);
       if (read) reads = read === mrz ? reads + 1 : 1;
-      mrz = read ?? mrz;
+      misses = read ? 0 : misses + 1;
+      mrz = read ?? (misses < FORGET_AFTER ? mrz : null);
+      if (!mrz) reads = 0;
       return { ready: reads >= 3, mrz };
     }
     const ok = !!quad && fits(quad, guide) && (need === 'edges' || lines.length >= 2);
